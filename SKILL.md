@@ -102,9 +102,9 @@ returns `400 Bad Request` or `401 Unauthorized`.
 **Clock skew:** the `epoch` value must be close to the server's clock.
 A request is rejected as `401 Unauthorized` (`Epoch Timeout`) when
 `epoch` is more than **120 seconds in the past** or more than **60
-seconds in the future** (`400 Invalid Epoch`); the public docs quote 30
-seconds as the safe bound, so aim for that. The merchant's server clock
-must be synchronised (NTP, chrony, or your cloud provider's time service).
+seconds in the future** (`400 Invalid Epoch`). Keep the clock well inside
+that window — the merchant's server clock must be synchronised (NTP,
+chrony, or your cloud provider's time service).
 
 > ⚠️ **Always send `checksum-version: 2` with a fresh `nonce`.** Version 2
 > signs the method, path, body, epoch, and nonce, so a checksum captured
