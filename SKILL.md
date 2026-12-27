@@ -1,6 +1,6 @@
 ---
 name: chip-send-integration
-description: Use this skill whenever the user wants to integrate the CHIP Send (chip-in.asia) payouts API into their application. Trigger this skill for tasks involving listing accounts, registering recipient bank accounts, requesting budget allocations, creating send instructions, configuring webhooks, or troubleshooting the three-header auth scheme (Authorization + epoch + HMAC-SHA512 checksum). This skill covers backend API integration in a language-agnostic way.
+description: Use this skill whenever the user wants to integrate the CHIP Send (chip-in.asia) payouts API into their application. Trigger this skill for tasks involving listing accounts, registering recipient bank accounts, requesting budget allocations, creating send instructions, configuring webhooks, or troubleshooting request signing (checksum version 2: Authorization + epoch + nonce + checksum-version + HMAC-SHA512 checksum). This skill covers backend API integration in a language-agnostic way.
 ---
 
 # CHIP Send — Backend Integration Skill
@@ -48,8 +48,10 @@ not as the canonical list. Always cross-check the spec.
 | Base URL (sandbox) | `https://staging-api.chip-in.asia/api` |
 | Base URL (production) | `https://api.chip-in.asia/api` |
 | Auth header 1 | `Authorization: Bearer <API Key>` |
-| Auth header 2 | `epoch: <unix seconds, must be within 30s of server>` |
-| Auth header 3 | `checksum: HEX( HMAC_SHA512( api_secret, "<epoch><api_key>" ) )` |
+| Auth header 2 | `epoch: <unix seconds, within 120s past / 60s future of server>` |
+| Auth header 3 | `nonce: <16–64 chars A-Z a-z 0-9 _ -, fresh per request>` |
+| Auth header 4 | `checksum-version: 2` |
+| Auth header 5 | `checksum: HEX( HMAC_SHA512( api_secret, <seven-line signing string> ) )` |
 | Content-Type | `application/json` |
 | OpenAPI spec | https://docs.chip-in.asia/openapi/chip-send.yaml |
 | Docs | https://docs.chip-in.asia/chip-send/api-reference/introduction |
@@ -86,48 +88,85 @@ Both credentials are available in the merchant portal at
 
 ## How Authentication Works
 
-Every request must include three headers. Skipping any one of them
-returns `401 Unauthorized`.
+Every request must include these headers. Skipping any one of them
+returns `400 Bad Request` or `401 Unauthorized`.
 
 | Header | Value |
 |---|---|
 | `Authorization` | `Bearer <API Key>` |
 | `epoch` | Current Unix timestamp in seconds (e.g. `1689826456`) |
+| `nonce` | 16–64 characters from `A-Z a-z 0-9 _ -`, different on every request |
+| `checksum-version` | `2` |
 | `checksum` | Hex-encoded HMAC-SHA512 of the signing string, computed with the API Secret |
 
 **Clock skew:** the `epoch` value must be close to the server's clock.
 A request is rejected as `401 Unauthorized` (`Epoch Timeout`) when
 `epoch` is more than **120 seconds in the past** or more than **60
-seconds in the future**; the public docs quote 30 seconds as the safe
-bound, so aim for that. The merchant's server clock must be synchronised
-(NTP, chrony, or your cloud provider's time service).
+seconds in the future** (`400 Invalid Epoch`). Keep the clock well inside
+that window — the merchant's server clock must be synchronised (NTP,
+chrony, or your cloud provider's time service).
 
-### How to compute the checksum
+> ⚠️ **Always send `checksum-version: 2` with a fresh `nonce`.** Version 2
+> signs the method, path, body, epoch, and nonce, so a checksum captured
+> from one call cannot be replayed on another. The legacy version-1
+> scheme (a request without `checksum-version`) is accepted during
+> migration only and must not be used for new integrations — it does not
+> sign the request, so a checksum captured from one request can be
+> replayed against a different endpoint until the epoch window closes.
 
-The signing string is formed by **concatenating the `epoch` value
-and the API Key with no separator, in that order**:
+### How to compute the checksum (checksum version 2)
 
+The signing string is **seven lines joined with a single newline
+(`\n`), with no trailing newline**:
+
+```text
+v2
+<METHOD>
+<PATH AND QUERY>
+<SHA-256 of the exact request body, lowercase hex>
+<epoch>
+<nonce>
+<API Key>
 ```
-signing_string = <epoch> + <API Key>
-```
 
-For example, with `epoch = 1689826456` and
-`API Key = e0645c9e-fcf2-4f29-a327-202f7ed3d969`:
-
-```
-1689826456e0645c9e-fcf2-4f29-a327-202f7ed3d969
-```
+- `<METHOD>` — uppercase: `GET`, `POST`, `PATCH`, `DELETE`.
+- `<PATH AND QUERY>` — everything after the host, for example
+  `/api/send/send_instructions` or
+  `/api/send/send_instructions?limit=10`.
+- **Body digest** — SHA-256 of the exact bytes you send, lowercase hex.
+  An empty body hashes to
+  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+  Sign the same bytes you send; do not re-serialise or reformat the
+  payload after signing.
+- `<epoch>` and `<nonce>` — the same values sent in the headers.
+- `<API Key>` — the same value sent in `Authorization`.
 
 The checksum is then:
 
-```
-checksum = HEX( HMAC_SHA512( key = API Secret, message = signing_string ) )
+```text
+checksum = HEX( HMAC_SHA512( key = API Secret, message = signing string ) )
 ```
 
-The expected value for the example above is:
+For example, with `API Key = e0645c9e-fcf2-4f29-a327-202f7ed3d969`,
+`API Secret = test_api_secret_not_a_real_credential` (test vector only),
+`epoch = 1796223638`, `nonce = abcdefghijklmnop1234`,
+`POST /api/send/send_instructions`, and body
+`{"amount":10,"reference":"INV-001"}`, the signing string is:
 
+```text
+v2
+POST
+/api/send/send_instructions
+6700d0446005f2f58beddd93d760a5b2ea68694068bf6fdedfdab4aa501260df
+1796223638
+abcdefghijklmnop1234
+e0645c9e-fcf2-4f29-a327-202f7ed3d969
 ```
-45bee62dba8087ab1e7e767d92f8d6e26f8bd19ee5fd2fef6386bb9425976498a86ffdbddb7a49919998e993c20626196ea652320f438a9528d2b8c9d19ec266
+
+The expected checksum for the example above is:
+
+```text
+56ea4b83eb5a492b63ecb046e232d733b58fdbb44b19055983a89129544099b5ed44b15973726a22c7d88982b630ba7d6621bd0187ec3e0bb9d28a3c6043f4db
 ```
 
 Use this as a unit-test fixture to verify your implementation before
@@ -139,59 +178,103 @@ sending any real request.
 ```js
 const crypto = require('crypto');
 
+const method = 'POST';
+const path = '/api/send/send_instructions';
+const body = JSON.stringify({ amount: 10, reference: 'INV-001' }); // sign these exact bytes
 const epoch = Math.floor(Date.now() / 1000).toString();
+const nonce = crypto.randomBytes(16).toString('hex'); // fresh per request
 const apiKey = process.env.CHIP_API_KEY;
 const apiSecret = process.env.CHIP_API_SECRET;
 
-const signingString = epoch + apiKey;
+const signingString = [
+  'v2',
+  method,
+  path,
+  crypto.createHash('sha256').update(body).digest('hex'),
+  epoch,
+  nonce,
+  apiKey
+].join('\n');
+
 const checksum = crypto
   .createHmac('sha512', apiSecret)
   .update(signingString)
   .digest('hex');
 
-// Then send the request with headers:
+// Then send `body` unchanged, with headers:
 //   Authorization: Bearer <apiKey>
 //   epoch: <epoch>
+//   nonce: <nonce>
+//   checksum-version: 2
 //   checksum: <checksum>
 ```
 
 **Python**:
 ```python
-import hashlib, hmac, time
+import hashlib, hmac, json, os, secrets, time
 
+method = "POST"
+path = "/api/send/send_instructions"
+body = json.dumps({"amount": 10, "reference": "INV-001"})  # sign these exact bytes
 epoch = str(int(time.time()))
+nonce = secrets.token_hex(16)
 api_key = os.getenv("CHIP_API_KEY")
 api_secret = os.getenv("CHIP_API_SECRET")
 
-signing_string = (epoch + api_key).encode()
-checksum = hmac.new(api_secret.encode(), signing_string, hashlib.sha512).hexdigest()
+signing_string = "\n".join([
+    "v2",
+    method,
+    path,
+    hashlib.sha256(body.encode()).hexdigest(),
+    epoch,
+    nonce,
+    api_key,
+])
+checksum = hmac.new(api_secret.encode(), signing_string.encode(), hashlib.sha512).hexdigest()
 
-# Then send the request with headers:
+# Then send `body` unchanged, with headers:
 #   Authorization: Bearer <api_key>
 #   epoch: <epoch>
+#   nonce: <nonce>
+#   checksum-version: 2
 #   checksum: <checksum>
 ```
 
 **PHP**:
 ```php
 <?php
+$method = 'POST';
+$path = '/api/send/send_instructions';
+$body = json_encode(['amount' => 10, 'reference' => 'INV-001']); // sign these exact bytes
 $epoch = (string) time();
+$nonce = bin2hex(random_bytes(16));
 $apiKey = getenv('CHIP_API_KEY');
 $apiSecret = getenv('CHIP_API_SECRET');
 
-$signingString = $epoch . $apiKey;
+$signingString = implode("\n", [
+    'v2',
+    $method,
+    $path,
+    hash('sha256', $body),
+    $epoch,
+    $nonce,
+    $apiKey,
+]);
 $checksum = hash_hmac('sha512', $signingString, $apiSecret);
 
-// Then send the request with headers:
+// Then send `body` unchanged, with headers:
 //   Authorization: Bearer <apiKey>
 //   epoch: <epoch>
+//   nonce: <nonce>
+//   checksum-version: 2
 //   checksum: <checksum>
 ```
 
 > ⚠️ **The checksum must be recomputed for every request with a
-> fresh `epoch`.** A common integration bug is computing the
-> checksum once and reusing it across requests — the server will
-> reject these as `Unauthorized`.
+> fresh `epoch` and `nonce`.** Do not compute it once and reuse it
+> across requests or retries: the server rejects a reused nonce with
+> `400 Checksum already used`, and a saved checksum will not verify
+> once the method, path, body, epoch, or nonce changes.
 
 ---
 
@@ -218,8 +301,8 @@ CHIP_API_KEY=your_api_key_here
 CHIP_API_SECRET=your_api_secret_here
 ```
 
-**Generate a smoke-test script.** This verifies your three-header
-auth works end-to-end before wiring up the full payout flow.
+**Generate a smoke-test script.** This verifies your request signing
+(checksum version 2) works end-to-end before wiring up the full payout flow.
 
 **Node.js** — save as `test-chip-send.js`:
 ```js
@@ -229,17 +312,32 @@ const crypto = require('crypto');
 
 const apiKey = process.env.CHIP_API_KEY;
 const apiSecret = process.env.CHIP_API_SECRET;
+const method = 'GET';
+const path = '/api/send/accounts';
+const body = ''; // GET has no body: sign the SHA-256 of the empty bytes
 const epoch = Math.floor(Date.now() / 1000).toString();
-const signingString = epoch + apiKey;
+const nonce = crypto.randomBytes(16).toString('hex'); // fresh per request
+
+const signingString = [
+  'v2',
+  method,
+  path,
+  crypto.createHash('sha256').update(body).digest('hex'),
+  epoch,
+  nonce,
+  apiKey
+].join('\n');
 const checksum = crypto.createHmac('sha512', apiSecret).update(signingString).digest('hex');
 
 const options = {
   hostname: 'staging-api.chip-in.asia',
-  path: '/api/send/accounts',
-  method: 'GET',
+  path,
+  method,
   headers: {
     'Authorization': `Bearer ${apiKey}`,
     'epoch': epoch,
+    'nonce': nonce,
+    'checksum-version': '2',
     'checksum': checksum
   }
 };
@@ -269,21 +367,36 @@ req.end();
 
 **Python** — save as `test_chip_send.py`:
 ```python
-import os, json, hmac, hashlib, time, urllib.request
+import os, json, hmac, hashlib, secrets, time, urllib.request
 from dotenv import load_dotenv
 load_dotenv()
 
 api_key = os.getenv("CHIP_API_KEY")
 api_secret = os.getenv("CHIP_API_SECRET")
+method = "GET"
+path = "/api/send/accounts"
+body = b""  # GET has no body: sign the SHA-256 of the empty bytes
 epoch = str(int(time.time()))
-signing_string = (epoch + api_key).encode()
-checksum = hmac.new(api_secret.encode(), signing_string, hashlib.sha512).hexdigest()
+nonce = secrets.token_hex(16)
+
+signing_string = "\n".join([
+    "v2",
+    method,
+    path,
+    hashlib.sha256(body).hexdigest(),
+    epoch,
+    nonce,
+    api_key,
+])
+checksum = hmac.new(api_secret.encode(), signing_string.encode(), hashlib.sha512).hexdigest()
 
 req = urllib.request.Request(
-    "https://staging-api.chip-in.asia/api/send/accounts",
+    f"https://staging-api.chip-in.asia{path}",
     headers={
         "Authorization": f"Bearer {api_key}",
         "epoch": epoch,
+        "nonce": nonce,
+        "checksum-version": "2",
         "checksum": checksum
     }
 )
@@ -297,7 +410,7 @@ except urllib.error.HTTPError as e:
 ```
 
 Run it: `node test-chip-send.js` or `python test_chip_send.py`. A
-`200 OK` with an accounts payload confirms the three-header auth
+`200 OK` with an accounts payload confirms the checksum-v2 request signing
 works. **Delete the test script before deploying to production.**
 
 ---
@@ -565,7 +678,7 @@ Canonical reference:
 > 🧪 **Complete all sandbox testing before switching to live credentials.**
 
 - [ ] `.env` created with sandbox API Key and Secret, added to `.gitignore`
-- [ ] Test script returned `200 OK` from `/send/accounts`
+- [ ] Test script returned `200 OK` from `/api/send/accounts`
 - [ ] A full payout completed in sandbox (all four steps, ending
       in `state: "completed"`)
 - [ ] Webhook signature verification tested with a test delivery
@@ -573,7 +686,8 @@ Canonical reference:
       create a duplicate
 - [ ] Test script deleted before production deploy
 - [ ] Server clock synchronised (NTP) — verify the `epoch` value
-      stays within 30 seconds of the server's clock
+      stays within the server's accepted window (120 s past / 60 s future)
+- [ ] `checksum-version: 2` and a fresh `nonce` sent on every request
 - [ ] Switch `.env` values to **production** credentials from
       [CHIP Control → Settings → Applications](https://portal.chip-in.asia/control/settings/applications)
 - [ ] Switch base URL from `staging-api.chip-in.asia` to
@@ -587,12 +701,16 @@ Canonical reference:
 
 | Problem | Likely cause | Fix |
 |---|---|---|
-| `401 Unauthorized` with no detail | `epoch` is more than 30 s off the server clock | NTP-sync the server; verify with `date +%s` against an NTP source |
-| `401 Unauthorized` with checksum error | Wrong signing string or encoding | Verify: (a) string is `<epoch><api_key>` **no separator**, (b) the message is a *string* not JSON, (c) output is **hex** (not base64), (d) **SHA-512** (not SHA-256) |
+| `401 Epoch Timeout` / `401 Unauthorized` with no detail | `epoch` is more than 120 s in the past | NTP-sync the server; verify with `date +%s` against an NTP source |
+| `400 Invalid Epoch` | `epoch` is more than 60 s in the future | NTP-sync the server and regenerate the checksum |
+| `401 Unauthorized` with checksum error (`400 Invalid Checksum`) | Wrong signing string or encoding | Verify: (a) string is the seven lines (`v2` plus six data lines) joined by `\n`, **no trailing newline**, (b) method uppercase, path includes the query string, body digest is SHA-256 of the exact bytes sent, (c) output is **hex** (not base64), (d) **SHA-512** (not SHA-256), (e) `checksum-version: 2` |
 | `401 Unauthorized` with auth error | `Authorization: Bearer <API Key>` header missing/malformed | Confirm header is present and the API Key is correct |
-| `400 Bad Request` on a valid-looking payload | `epoch` or `checksum` header missing or has unexpected characters | All three headers required on every request |
-| Works in Postman, fails from code | Checksum is being computed once and reused | Recompute checksum with a fresh `epoch` for every request |
-| `403 Forbidden` on create-send-instruction | Insufficient balance | Call `POST /send/send_limits` to allocate more, or wait for the existing allocation to be approved |
+| `400 Missing nonce header` / `400 Invalid nonce format` | `checksum-version: 2` sent without a valid `nonce` | Use 16–64 characters from `A-Z a-z 0-9 _ -`, fresh for every request |
+| `400 Checksum already used` | `nonce` reused | Generate a fresh `nonce` (and `epoch`) for every attempt, including retries |
+| `400 checksum-version "…" is not supported` | `checksum-version` is neither `2` nor omitted | Send `checksum-version: 2` |
+| `400 Bad Request` on a valid-looking payload | `epoch`, `nonce`, `checksum-version`, or `checksum` header missing, or a value has unexpected characters | Send all required headers on every request |
+| Works in Postman, fails from code | Checksum computed once and reused, or body re-serialised after signing | Recompute with a fresh `epoch` and `nonce` per request; sign the exact bytes sent and do not reformat them afterwards |
+| `403 Forbidden` on create-send-instruction | Insufficient balance | Call `POST /api/send/send_limits` to allocate more, or wait for the existing allocation to be approved |
 | Recipient never receives the email | `send_recipient_receipt` is `false`, or email went to spam | Set the field to `true`; verify the recipient's email address |
 | `amount` field rejected as "must be string" | Sent a JSON number instead of a string | Send `"100"` (string) — Send requires string amounts to avoid float precision loss |
 
